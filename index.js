@@ -6,8 +6,6 @@ const {
     ButtonBuilder,
     ButtonStyle,
     EmbedBuilder,
-    StringSelectMenuBuilder,
-    PermissionsBitField,
     ModalBuilder,
     TextInputBuilder,
     TextInputStyle
@@ -48,10 +46,8 @@ const client = new Client({
 const DATA_FILE = path.join(__dirname, 'data.json');
 const CHECK_INTERVAL_MS = 30 * 1000;
 const BRT_OFFSET_MS = -3 * 60 * 60 * 1000; // Horário de Brasília (UTC-3)
-const ELU_USER_ID = '210789096837218306';
 
 const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
-const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const EPHEMERAL_AUTO_DELETE_MS = 14 * 60 * 1000 + 30 * 1000; // 14m30s (dentro do limite de 15min do token do Discord)
 
@@ -59,97 +55,72 @@ const JSONBIN_KEY = process.env.JSONBIN_KEY || '';
 const JSONBIN_BIN_ID = process.env.JSONBIN_BIN_ID || '';
 const USE_JSONBIN = JSONBIN_KEY !== '' && JSONBIN_BIN_ID !== '';
 
-// ===== [TEMPORÁRIO - FÁCIL DE REMOVER] TROLL AMIGOS =====
-let trollEnabled = true; // Mude para false (ou use !troll no Discord) para desativar
-const trollChatTrackers = {};
-const trollVoiceTrackers = {};
-const voiceTrollBusyGuilds = new Set();
+// ===== ÁUDIO AO CONECTAR NO CHAT DE VOZ =====
+const VOICE_TARGET_USER_ID = '372538969805553664';
+const AUDIO_DIR = __dirname;
+const voiceBusyGuilds = new Set();
+let lastPlayedAudioFile = null;
 
-function getBrasiliaDayKey(now = Date.now()) {
-    const d = new Date(now + BRT_OFFSET_MS);
-    const y = d.getUTCFullYear();
-    const m = String(d.getUTCMonth() + 1).padStart(2, '0');
-    const day = String(d.getUTCDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
-}
-
-function randomInt(min, max) {
-    return Math.floor(Math.random() * (max - min + 1)) + min;
-}
-
-function getOrInitTrollTracker(map, userId, minCap, maxCap, now = Date.now()) {
-    const dayKey = getBrasiliaDayKey(now);
-    let tracker = map[userId];
-    if (!tracker || tracker.dayKey !== dayKey) {
-        tracker = {
-            dayKey,
-            countToday: 0,
-            dailyCap: randomInt(minCap, maxCap),
-            nextAllowedAt: 0,
-            misses: 0,
-            lastMissAt: 0
-        };
-        map[userId] = tracker;
-    }
-    return tracker;
-}
-
-// Adicione novos usuários aqui (1 a 3x/dia, cooldown aleatório de 2h30 a 5h, chance progressiva):
-const TROLL_TARGETS = {
-    '107209586880073728': {
-        file: path.join(__dirname, 'videoplayback.mp4'),
-        text: null // se null, envia apenas a marcação <@id>
-    }
-};
-
-async function handleTrollAmigo(message) {
-    if (!trollEnabled) return;
-    const userId = message.author.id;
-    const target = TROLL_TARGETS[userId];
-    if (!target) return;
-    if (target.file && !fs.existsSync(target.file)) return;
-
-    const now = Date.now();
-    const tracker = getOrInitTrollTracker(trollChatTrackers, userId, 1, 3, now);
-    if (tracker.countToday >= tracker.dailyCap || now < tracker.nextAllowedAt) return;
-
-    const chance = Math.min(1, 0.08 + tracker.misses * 0.05);
-    if (Math.random() >= chance) {
-        if (now - tracker.lastMissAt >= 15 * 1000) {
-            tracker.misses += 1;
-            tracker.lastMissAt = now;
-        }
-        return;
-    }
-
-    const payload = {
-        content: target.text ? `<@${userId}> ${target.text}` : `<@${userId}>`
-    };
-    if (target.file) {
-        payload.files = [target.file];
-    }
-
+function getAudioFiles() {
     try {
-        await message.channel.send(payload);
-        tracker.countToday += 1;
-        tracker.misses = 0;
-        tracker.nextAllowedAt = Date.now() + randomInt(150, 300) * 60 * 1000; // 2h30 a 5h
+        return fs
+            .readdirSync(AUDIO_DIR)
+            .filter(file => /\.(ogg|mp3)$/i.test(file))
+            .map(file => path.join(AUDIO_DIR, file))
+            .filter(fullPath => {
+                try {
+                    return fs.statSync(fullPath).isFile();
+                } catch (e) {
+                    return false;
+                }
+            });
     } catch (err) {
-        console.error('Erro ao enviar troll:', err.message);
+        console.error('Erro ao listar arquivos de áudio:', err.message);
+        return [];
     }
 }
 
-// Usuários que acionam áudio local ao conectar no chat de voz (1 a 3x/dia, cooldown 2h a 4h30, pity 45% -> 75% -> 100%):
-const TROLL_VOICE_TARGETS = {
-    '275466111376687104': { audioFile: path.join(__dirname, '1535432241113469058.ogg') },
-    '237228450455224321': { audioFile: path.join(__dirname, '1535432241113469058.ogg') }
-};
+function pickRandomAudioFile(files) {
+    if (!files || files.length === 0) return null;
+    const pool = files.length > 1 && lastPlayedAudioFile
+        ? files.filter(f => f !== lastPlayedAudioFile)
+        : files;
+    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    lastPlayedAudioFile = chosen;
+    return chosen;
+}
 
-async function handleVoiceTroll(oldState, newState) {
-    if (!trollEnabled) return;
-    const userId = newState.id;
-    const target = TROLL_VOICE_TARGETS[userId];
-    if (!target || !target.audioFile || !fs.existsSync(target.audioFile)) return;
+function isOggOpusFile(filePath) {
+    if (path.extname(filePath).toLowerCase() !== '.ogg') return false;
+    let fd = null;
+    try {
+        fd = fs.openSync(filePath, 'r');
+        const header = Buffer.alloc(64);
+        const bytesRead = fs.readSync(fd, header, 0, header.length, 0);
+        const slice = header.subarray(0, bytesRead);
+        return slice.subarray(0, 4).toString('ascii') === 'OggS' && slice.includes(Buffer.from('OpusHead'));
+    } catch (e) {
+        return false;
+    } finally {
+        if (fd !== null) {
+            try { fs.closeSync(fd); } catch (e) {}
+        }
+    }
+}
+
+function createLocalAudioResource(filePath) {
+    if (isOggOpusFile(filePath)) {
+        return createAudioResource(fs.createReadStream(filePath), {
+            inputType: StreamType.OggOpus
+        });
+    }
+    return createAudioResource(filePath, {
+        inputType: StreamType.Arbitrary
+    });
+}
+
+async function handleVoiceTargetJoin(oldState, newState) {
+    if (newState.id !== VOICE_TARGET_USER_ID) return;
 
     // Só dispara quando o usuário NÃO estava em nenhuma sala de voz e conectou agora (ignora troca de sala e canal AFK)
     if (oldState.channelId || !newState.channelId) return;
@@ -158,30 +129,22 @@ async function handleVoiceTroll(oldState, newState) {
     const channel = newState.channel;
     if (!channel || !channel.joinable) return;
 
-    const now = Date.now();
-    const tracker = getOrInitTrollTracker(trollVoiceTrackers, userId, 1, 3, now);
-    if (tracker.countToday >= tracker.dailyCap || now < tracker.nextAllowedAt) return;
+    const audioFiles = getAudioFiles();
+    if (audioFiles.length === 0) return;
 
     const guildId = channel.guild.id;
-    if (voiceTrollBusyGuilds.has(guildId)) return;
-
-    const voiceChances = [0.45, 0.75, 1.0];
-    const chance = voiceChances[Math.min(tracker.misses, voiceChances.length - 1)];
-    if (Math.random() >= chance) {
-        tracker.misses += 1;
-        tracker.lastMissAt = now;
-        return;
-    }
-
-    voiceTrollBusyGuilds.add(guildId);
+    if (voiceBusyGuilds.has(guildId)) return;
+    voiceBusyGuilds.add(guildId);
 
     let connection = null;
     let player = null;
     try {
-        // Pequeno atraso cômico antes de entrar
-        await new Promise(resolve => setTimeout(resolve, randomInt(1500, 4000)));
+        await new Promise(resolve => setTimeout(resolve, 1000));
         const freshChannel = newState.guild.channels.cache.get(channel.id);
-        if (!freshChannel || !freshChannel.members.has(userId)) return;
+        if (!freshChannel || !freshChannel.members.has(VOICE_TARGET_USER_ID)) return;
+
+        const audioFile = pickRandomAudioFile(audioFiles);
+        if (!audioFile) return;
 
         connection = joinVoiceChannel({
             channelId: channel.id,
@@ -190,29 +153,24 @@ async function handleVoiceTroll(oldState, newState) {
             selfDeaf: true,
             selfMute: false
         });
+        connection.on('error', err => console.error('Erro na conexão de voz:', err.message));
 
         await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
-        await new Promise(resolve => setTimeout(resolve, 400));
+        await new Promise(resolve => setTimeout(resolve, 300));
 
         player = createAudioPlayer({
             behaviors: { noSubscriber: NoSubscriberBehavior.Stop }
         });
-        const resource = createAudioResource(fs.createReadStream(target.audioFile), {
-            inputType: StreamType.OggOpus
-        });
+        player.on('error', err => console.error('Erro no player de áudio:', err.message));
 
+        const resource = createLocalAudioResource(audioFile);
         connection.subscribe(player);
         player.play(resource);
 
-        await entersState(player, AudioPlayerStatus.Playing, 5_000);
-        tracker.countToday += 1;
-        tracker.misses = 0;
-        tracker.nextAllowedAt = Date.now() + randomInt(120, 270) * 60 * 1000; // 2h a 4h30
-
-        // Aguarda o áudio terminar completamente antes de sair do canal
-        await entersState(player, AudioPlayerStatus.Idle, 30_000);
+        await entersState(player, AudioPlayerStatus.Playing, 10_000);
+        await entersState(player, AudioPlayerStatus.Idle, 60_000);
     } catch (err) {
-        console.error(`Erro ao tocar áudio troll para ${userId}:`, err.message);
+        console.error(`Erro ao tocar áudio para ${VOICE_TARGET_USER_ID}:`, err.message);
     } finally {
         if (player) {
             try { player.stop(true); } catch (e) {}
@@ -220,17 +178,15 @@ async function handleVoiceTroll(oldState, newState) {
         if (connection && connection.state.status !== VoiceConnectionStatus.Destroyed) {
             try { connection.destroy(); } catch (e) {}
         }
-        voiceTrollBusyGuilds.delete(guildId);
+        voiceBusyGuilds.delete(guildId);
     }
 }
-// ===== [FIM DO BLOCO TEMPORÁRIO] =====
 
 // ===== ESTADO PADRÃO =====
 const DEFAULT_STATE = {
     panelChannelId: null,
     panelMessageId: null,
     lastAlertMessageId: null,
-    packsMenuMessageId: null,
 
     // 1. Freedich Gold Trader (2h ON / 2h OFF ou MIA)
     freedich: {
@@ -239,23 +195,7 @@ const DEFAULT_STATE = {
         lastActionTime: null  // Timestamp em ms do último evento ON/OFF
     },
 
-    // 2. Packs (configurado apenas via !packs pelo EluDelu; botão Replantei só no PV do Gestor)
-    packs: {
-        finishTime: null,
-        notified: false,
-        recipients: ['elu', 'trollei', 'tock'],
-        manager: 'elu'
-    },
-
-    // Membros salvos para seleção no menu !packs
-    members: {
-        elu:      { name: 'EluDelu',   id: '210789096837218306' },
-        trollei:  { name: 'Trollei',   id: '372538969805553664' },
-        tock:     { name: 'TockTock',  id: '467871652517249034' },
-        tonelada: { name: 'Tonelada',  id: '237228450455224321' }
-    },
-
-    // 3. Costume & Undergarment individual (chave = Discord User ID)
+    // 2. Costume & Undergarment individual (chave = Discord User ID)
     wardrobe: {}
 };
 
@@ -267,12 +207,6 @@ let saveQueue = Promise.resolve();
 function mergeState(saved) {
     if (!saved || typeof saved !== 'object') return;
 
-    const mergedMembers = (saved.members && Object.keys(saved.members).length > 0)
-        ? saved.members
-        : state.members;
-
-    const memberKeys = Object.keys(mergedMembers);
-
     const savedFreedich = saved.freedich && typeof saved.freedich === 'object' ? saved.freedich : {};
     const validStatus = ['ON', 'OFF', 'MIA'].includes(savedFreedich.status) ? savedFreedich.status : 'MIA';
     const nextChangeTime = typeof savedFreedich.nextChangeTime === 'number' ? savedFreedich.nextChangeTime : null;
@@ -280,34 +214,17 @@ function mergeState(saved) {
         ? savedFreedich.lastActionTime
         : (nextChangeTime ? nextChangeTime - TWO_HOURS_MS : null);
 
-    const savedPacks = saved.packs && typeof saved.packs === 'object' ? saved.packs : {};
-    const recipients = Array.isArray(savedPacks.recipients)
-        ? savedPacks.recipients.filter(k => mergedMembers[k])
-        : DEFAULT_STATE.packs.recipients.filter(k => mergedMembers[k]);
-
-    const manager = (savedPacks.manager && mergedMembers[savedPacks.manager])
-        ? savedPacks.manager
-        : (mergedMembers[DEFAULT_STATE.packs.manager] ? DEFAULT_STATE.packs.manager : (memberKeys[0] || null));
-
     const savedWardrobe = (saved.wardrobe && typeof saved.wardrobe === 'object') ? saved.wardrobe : {};
 
     state = {
         panelChannelId: saved.panelChannelId || null,
         panelMessageId: saved.panelMessageId || null,
         lastAlertMessageId: saved.lastAlertMessageId || null,
-        packsMenuMessageId: saved.packsMenuMessageId || null,
         freedich: {
             status: validStatus,
             nextChangeTime,
             lastActionTime
         },
-        packs: {
-            finishTime: typeof savedPacks.finishTime === 'number' ? savedPacks.finishTime : null,
-            notified: Boolean(savedPacks.notified),
-            recipients,
-            manager
-        },
-        members: mergedMembers,
         wardrobe: savedWardrobe
     };
 }
@@ -467,16 +384,6 @@ function parseDHM(input) {
     return totalMs;
 }
 
-function getMember(key) {
-    return state.members[key] || null;
-}
-
-function getMention(key) {
-    const m = getMember(key);
-    if (!m) return `**${key}**`;
-    return m.id ? `<@${m.id}>` : `**${m.name}**`;
-}
-
 async function sendDMByUserId(userId, payload) {
     if (!userId) return false;
     try {
@@ -487,10 +394,6 @@ async function sendDMByUserId(userId, payload) {
     } catch (err) {
         return false;
     }
-}
-
-function isAdmin(interaction) {
-    return Boolean(interaction.member?.permissions?.has(PermissionsBitField.Flags.Administrator));
 }
 
 async function replyEphemeral(interaction, payload) {
@@ -670,94 +573,6 @@ function buildWardrobeMenuPayload(userId, notice = '') {
     };
 }
 
-// ===== PACKS (!packs EXCLUSIVO ELUDELU) =====
-function buildPacksConfigPayload() {
-    const memberEntries = Object.entries(state.members);
-    const rows = [];
-
-    if (memberEntries.length > 0) {
-        const recipientOptions = memberEntries.slice(0, 25).map(([key, m]) => ({
-            label: m.name,
-            description: `ID: ${m.id}`,
-            value: key,
-            default: state.packs.recipients.includes(key)
-        }));
-
-        const selectRecipients = new StringSelectMenuBuilder()
-            .setCustomId('packs_select_recipients')
-            .setPlaceholder('Escolha quem RECEBE o alerta no PV')
-            .setMinValues(1)
-            .setMaxValues(recipientOptions.length)
-            .addOptions(recipientOptions);
-
-        const managerOptions = memberEntries.slice(0, 25).map(([key, m]) => ({
-            label: m.name,
-            description: `ID: ${m.id}`,
-            value: key,
-            default: state.packs.manager === key
-        }));
-
-        const selectManager = new StringSelectMenuBuilder()
-            .setCustomId('packs_select_manager')
-            .setPlaceholder('Escolha a pessoa GESTORA (botão Replantei no PV)')
-            .setMinValues(1)
-            .setMaxValues(1)
-            .addOptions(managerOptions);
-
-        rows.push(
-            new ActionRowBuilder().addComponents(selectRecipients),
-            new ActionRowBuilder().addComponents(selectManager)
-        );
-    }
-
-    const actionRow = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-            .setCustomId('packs_set_time')
-            .setLabel('⏱️ Definir Tempo Packs')
-            .setStyle(ButtonStyle.Primary),
-        new ButtonBuilder()
-            .setCustomId('packs_add_member')
-            .setLabel('➕ Adicionar / Editar Pessoa')
-            .setStyle(ButtonStyle.Success),
-        new ButtonBuilder()
-            .setCustomId('packs_remove_member')
-            .setLabel('🗑️ Remover Pessoa')
-            .setStyle(ButtonStyle.Danger)
-            .setDisabled(memberEntries.length === 0),
-        new ButtonBuilder()
-            .setCustomId('packs_close_menu')
-            .setLabel('❌ Fechar Menu')
-            .setStyle(ButtonStyle.Secondary)
-    );
-    rows.push(actionRow);
-
-    const p = state.packs;
-    const now = Date.now();
-    let timerLine = '⚪ **Timer dos Packs:** Sem timer ativo.';
-    if (p.finishTime) {
-        const ts = Math.floor(p.finishTime / 1000);
-        if (now >= p.finishTime) {
-            timerLine = `✅ **Timer dos Packs:** PRONTOS PARA COLHER! (<t:${ts}:R>)`;
-        } else {
-            timerLine = `⏳ **Timer dos Packs:** falta **${formatDuration(p.finishTime - now)}** — prontos em <t:${ts}:f> (<t:${ts}:R>)`;
-        }
-    }
-
-    const managerText = p.manager ? getMention(p.manager) : '*Não definido*';
-    const recipientsText = p.recipients.length > 0
-        ? p.recipients.map(k => getMention(k)).join(', ')
-        : '*Ninguém*';
-
-    return {
-        content:
-            `**⚙️ Configuração de Packs (Exclusivo EluDelu)**\n` +
-            `${timerLine}\n` +
-            `👑 **Gestor(a) (recebe botão Replantei no PV):** ${managerText}\n` +
-            `📩 **Recebem alerta no PV:** ${recipientsText}`,
-        components: rows
-    };
-}
-
 // ===== GESTÃO DE MENSAGENS DO CANAL (ZERO SPAM + PAINEL SEMPRE POR ÚLTIMO) =====
 async function deleteLastAlertMessage(channel) {
     if (!state.lastAlertMessageId || !channel) return;
@@ -778,7 +593,7 @@ async function sendNewPanel(channel) {
         } catch (e) {}
     }
 
-    // Remove quaisquer mensagens antigas do próprio bot que não sejam o painel novo, o alerta ativo ou o menu !packs aberto
+    // Remove quaisquer mensagens antigas do próprio bot que não sejam o painel novo ou o alerta ativo
     try {
         const recent = await channel.messages.fetch({ limit: 15 }).catch(() => null);
         if (recent) {
@@ -787,7 +602,6 @@ async function sendNewPanel(channel) {
                     msg.author.id === client.user.id &&
                     msg.id !== sentMessage.id &&
                     msg.id !== state.lastAlertMessageId &&
-                    msg.id !== state.packsMenuMessageId &&
                     msg.attachments.size === 0
                 ) {
                     await msg.delete().catch(() => null);
@@ -851,7 +665,7 @@ async function updatePanel(forceResend = false) {
     }
 }
 
-// ===== LOOP DE VERIFICAÇÃO DOS 3 TIMERS =====
+// ===== LOOP DE VERIFICAÇÃO DOS TIMERS =====
 async function runChecks() {
     const now = Date.now();
     let changed = false;
@@ -892,44 +706,7 @@ async function runChecks() {
         }
     }
 
-    // 2. Packs prontos (alerta no PV + botão Replantei SOMENTE no PV do Gestor)
-    if (state.packs.finishTime && now >= state.packs.finishTime && !state.packs.notified) {
-        state.packs.notified = true;
-        changed = true;
-
-        const targetKeys = new Set(state.packs.recipients);
-        if (state.packs.manager) targetKeys.add(state.packs.manager);
-
-        for (const key of targetKeys) {
-            const m = getMember(key);
-            if (!m || !m.id) continue;
-
-            const isManager = key === state.packs.manager;
-            if (isManager) {
-                const replantRow = new ActionRowBuilder().addComponents(
-                    new ButtonBuilder()
-                        .setCustomId('packs_replant')
-                        .setLabel('🌱 Replantei (Resetar p/ 3 Dias)')
-                        .setStyle(ButtonStyle.Success)
-                );
-                await sendDMByUserId(m.id, {
-                    content:
-                        `🌿 **Os packs estão prontos para colher!**\n` +
-                        `Você é a pessoa **Gestora** configurada.\n` +
-                        `Assim que replantar os novos packs, clique no botão abaixo para resetar o timer para **3 dias**:`,
-                    components: [replantRow]
-                });
-            } else {
-                await sendDMByUserId(m.id, {
-                    content:
-                        `🌿 **Os packs estão prontos para colher!**\n` +
-                        `Aviso automático para você que está na lista de alertas de Packs.`
-                });
-            }
-        }
-    }
-
-    // 3. Costume & Undergarment individual (aviso no PV com os 3 botões de lavar)
+    // 2. Costume & Undergarment individual (aviso no PV com os 3 botões de lavar)
     for (const [userId, data] of Object.entries(state.wardrobe)) {
         const costumeExpired = Boolean(data.costumeFinishTime && now >= data.costumeFinishTime && !data.costumeNotified);
         const underExpired = Boolean(data.undergarmentFinishTime && now >= data.undergarmentFinishTime && !data.undergarmentNotified);
@@ -1000,100 +777,16 @@ client.on('messageCreate', async (message) => {
         return;
     }
 
-    if (text === '!packs' && message.guild) {
-        if (message.deletable) await message.delete().catch(() => null);
-        if (message.author.id !== ELU_USER_ID) return;
-
-        if (state.packsMenuMessageId) {
-            const oldMenu = await message.channel.messages.fetch(state.packsMenuMessageId).catch(() => null);
-            if (oldMenu) await oldMenu.delete().catch(() => null);
-            state.packsMenuMessageId = null;
-        }
-
-        const sentMenu = await message.channel.send(buildPacksConfigPayload());
-        state.packsMenuMessageId = sentMenu.id;
-        await saveData();
-
-        const menuId = sentMenu.id;
-        setTimeout(async () => {
-            if (state.packsMenuMessageId === menuId) {
-                state.packsMenuMessageId = null;
-                await saveData();
-                await sentMenu.delete().catch(() => null);
-                await updatePanel(true);
-            }
-        }, 15 * 60 * 1000);
-        return;
-    }
-
-    if (text === '!troll' && message.guild) {
-        if (message.deletable) await message.delete().catch(() => null);
-        if (message.author.id !== ELU_USER_ID) return;
-        trollEnabled = !trollEnabled;
-        const feedback = await message.channel.send(trollEnabled ? '😈 Modo troll **ATIVADO**.' : '😇 Modo troll **DESATIVADO**.').catch(() => null);
-        if (feedback) setTimeout(() => feedback.delete().catch(() => null), 3000);
-        return;
-    }
-
-    if (message.guild) {
-        await handleTrollAmigo(message);
-    }
-
     if (state.panelChannelId === message.channel.id) {
         setTimeout(() => updatePanel(false), 1000);
     }
 });
 
 client.on('voiceStateUpdate', (oldState, newState) => {
-    handleVoiceTroll(oldState, newState).catch(err => console.error('Erro no voiceStateUpdate:', err.message));
+    handleVoiceTargetJoin(oldState, newState).catch(err => console.error('Erro no voiceStateUpdate:', err.message));
 });
 
 // ===== HELPERS DE INTERAÇÃO =====
-function requireElu(interaction) {
-    if (interaction.user.id !== ELU_USER_ID) {
-        replyEphemeral(interaction, {
-            content: '🚫 Apenas o EluDelu pode usar a configuração de Packs.'
-        }).catch(() => null);
-        return false;
-    }
-    return true;
-}
-
-async function handlePacksReplant(interaction) {
-    const managerMember = state.packs.manager ? getMember(state.packs.manager) : null;
-    const isDesignatedManager = Boolean(managerMember && managerMember.id === interaction.user.id);
-
-    if (!isDesignatedManager && interaction.user.id !== ELU_USER_ID && !isAdmin(interaction)) {
-        return replyEphemeral(interaction, {
-            content: `🚫 Apenas o(a) Gestor(a) (${managerMember ? managerMember.name : 'não definido'}) pode clicar em **Replantei**!`
-        });
-    }
-
-    state.packs.finishTime = Date.now() + THREE_DAYS_MS;
-    state.packs.notified = false;
-    await saveData();
-
-    const ts = Math.floor(state.packs.finishTime / 1000);
-
-    if (!interaction.guild && interaction.message?.author?.id === client.user.id) {
-        await interaction.update({
-            content: `🌱 **Packs replantados!** Timer resetado para **3 dias** (<t:${ts}:f> — <t:${ts}:R>).`,
-            components: []
-        });
-    } else {
-        await replyEphemeral(interaction, {
-            content: `🌱 **Packs replantados!** Timer resetado para **3 dias** (<t:${ts}:f> — <t:${ts}:R>).`
-        });
-    }
-
-    for (const key of state.packs.recipients) {
-        const m = getMember(key);
-        if (!m || !m.id || m.id === interaction.user.id) continue;
-        await sendDMByUserId(m.id, {
-            content: `🌱 **${interaction.user.username}** clicou em **Replantei**! Os próximos packs ficarão prontos em **3 dias** (<t:${ts}:f> — <t:${ts}:R>).`
-        });
-    }
-}
 
 async function handleWardrobeWash(interaction, mode) {
     const userId = interaction.user.id;
@@ -1197,98 +890,7 @@ client.on('interactionCreate', async (interaction) => {
                 return;
             }
 
-            // 2. Packs: Replantei (apenas no PV do Gestor)
-            if (customId === 'packs_replant') {
-                await handlePacksReplant(interaction);
-                return;
-            }
-
-            // 2. Packs (!packs exclusivo EluDelu)
-            if (customId === 'packs_set_time') {
-                if (!requireElu(interaction)) return;
-                const modal = new ModalBuilder()
-                    .setCustomId('modal_packs_time')
-                    .setTitle('Tempo dos Packs');
-
-                modal.addComponents(
-                    new ActionRowBuilder().addComponents(
-                        new TextInputBuilder()
-                            .setCustomId('input_packs_dhm')
-                            .setLabel('Duração p/ ficar pronto: (dias)(horas)(minutos)')
-                            .setStyle(TextInputStyle.Short)
-                            .setRequired(true)
-                            .setPlaceholder('Ex: (3)(0)(0) ou 2 14 30 ou 2d 14h 30m')
-                    )
-                );
-
-                await interaction.showModal(modal);
-                return;
-            }
-
-            if (customId === 'packs_add_member') {
-                if (!requireElu(interaction)) return;
-                const modal = new ModalBuilder()
-                    .setCustomId('modal_packs_add_member')
-                    .setTitle('Adicionar / Editar Pessoa (Packs)');
-
-                modal.addComponents(
-                    new ActionRowBuilder().addComponents(
-                        new TextInputBuilder()
-                            .setCustomId('input_member_name')
-                            .setLabel('Nome da Pessoa')
-                            .setStyle(TextInputStyle.Short)
-                            .setRequired(true)
-                            .setPlaceholder('Ex: EluDelu')
-                    ),
-                    new ActionRowBuilder().addComponents(
-                        new TextInputBuilder()
-                            .setCustomId('input_member_id')
-                            .setLabel('ID do Discord da Pessoa')
-                            .setStyle(TextInputStyle.Short)
-                            .setRequired(true)
-                            .setPlaceholder('Ex: 210789096837218306')
-                    )
-                );
-
-                await interaction.showModal(modal);
-                return;
-            }
-
-            if (customId === 'packs_remove_member') {
-                if (!requireElu(interaction)) return;
-                const entries = Object.entries(state.members);
-                if (entries.length === 0) {
-                    return replyEphemeral(interaction, { content: '⚠️ Nenhuma pessoa cadastrada.' });
-                }
-
-                const options = entries.slice(0, 25).map(([key, m]) => ({
-                    label: m.name,
-                    description: `ID: ${m.id}`,
-                    value: key
-                }));
-
-                const select = new StringSelectMenuBuilder()
-                    .setCustomId('packs_select_remove_member')
-                    .setPlaceholder('Selecione quem deseja remover')
-                    .addOptions(options);
-
-                await replyEphemeral(interaction, {
-                    content: '🗑️ Selecione a pessoa para remover da lista:',
-                    components: [new ActionRowBuilder().addComponents(select)]
-                });
-                return;
-            }
-
-            if (customId === 'packs_close_menu') {
-                if (!requireElu(interaction)) return;
-                state.packsMenuMessageId = null;
-                await saveData();
-                await interaction.message.delete().catch(() => null);
-                await updatePanel(true);
-                return;
-            }
-
-            // 3. Wardrobe: Menu Ephemeral individual (ao lado de Adicionar Timer)
+            // 2. Wardrobe: Menu Ephemeral individual (ao lado de Adicionar Timer)
             if (customId === 'wardrobe_menu') {
                 await replyEphemeral(interaction, buildWardrobeMenuPayload(interaction.user.id));
                 return;
@@ -1341,54 +943,6 @@ client.on('interactionCreate', async (interaction) => {
                 await interaction.update(
                     buildWardrobeMenuPayload(interaction.user.id, '🗑️ Seus alertas de Costume e Undergarment foram removidos.')
                 );
-                return;
-            }
-        }
-
-        // ---- SELECT MENUS ----
-        if (interaction.isStringSelectMenu()) {
-            const { customId } = interaction;
-
-            if (customId === 'packs_select_recipients') {
-                if (!requireElu(interaction)) return;
-                state.packs.recipients = interaction.values.filter(k => state.members[k]);
-                await saveData();
-                await interaction.update(buildPacksConfigPayload());
-                return;
-            }
-
-            if (customId === 'packs_select_manager') {
-                if (!requireElu(interaction)) return;
-                const chosen = interaction.values[0];
-                if (state.members[chosen]) {
-                    state.packs.manager = chosen;
-                    await saveData();
-                }
-                await interaction.update(buildPacksConfigPayload());
-                return;
-            }
-
-            if (customId === 'packs_select_remove_member') {
-                if (!requireElu(interaction)) return;
-                const key = interaction.values[0];
-                const removedName = state.members[key]?.name || key;
-                delete state.members[key];
-                state.packs.recipients = state.packs.recipients.filter(k => k !== key);
-                if (state.packs.manager === key) {
-                    const remainingKeys = Object.keys(state.members);
-                    state.packs.manager = remainingKeys[0] || null;
-                }
-                await saveData();
-
-                if (state.packsMenuMessageId && interaction.channel) {
-                    const menuMsg = await interaction.channel.messages.fetch(state.packsMenuMessageId).catch(() => null);
-                    if (menuMsg) await menuMsg.edit(buildPacksConfigPayload()).catch(() => null);
-                }
-
-                await interaction.update({
-                    content: `🗑️ **${removedName}** removido(a) da lista de Packs.`,
-                    components: []
-                });
                 return;
             }
         }
@@ -1450,68 +1004,7 @@ client.on('interactionCreate', async (interaction) => {
                 return;
             }
 
-            // 2. Packs Time Modal (!packs exclusivo EluDelu)
-            if (customId === 'modal_packs_time') {
-                if (!requireElu(interaction)) return;
-                const rawDhm = interaction.fields.getTextInputValue('input_packs_dhm').trim();
-                const ms = parseDHM(rawDhm);
-
-                if (!ms) {
-                    return replyEphemeral(interaction, {
-                        content: '⚠️ Formato inválido! Use `(dias)(horas)(minutos)`, ex: `(3)(0)(0)`, `2 14 30` ou `2d 14h 30m`.'
-                    });
-                }
-
-                state.packs.finishTime = Date.now() + ms;
-                state.packs.notified = false;
-                await saveData();
-
-                if (state.packsMenuMessageId && interaction.channel) {
-                    const menuMsg = await interaction.channel.messages.fetch(state.packsMenuMessageId).catch(() => null);
-                    if (menuMsg) await menuMsg.edit(buildPacksConfigPayload()).catch(() => null);
-                }
-
-                const ts = Math.floor(state.packs.finishTime / 1000);
-                await replyEphemeral(interaction, {
-                    content: `⏱️ **Timer dos Packs definido!** Falta **${formatDuration(ms)}** — prontos em <t:${ts}:f> (<t:${ts}:R>).`
-                });
-                return;
-            }
-
-            // 2. Packs Add/Edit Member Modal (!packs exclusivo EluDelu)
-            if (customId === 'modal_packs_add_member') {
-                if (!requireElu(interaction)) return;
-                const name = interaction.fields.getTextInputValue('input_member_name').trim();
-                const rawId = interaction.fields.getTextInputValue('input_member_id').trim();
-                const idMatch = rawId.match(/\d{17,20}/);
-
-                if (!idMatch) {
-                    return replyEphemeral(interaction, {
-                        content: '⚠️ ID do Discord inválido! Cole o ID numérico do usuário (17 a 20 dígitos).'
-                    });
-                }
-
-                const discordId = idMatch[0];
-                let existingKey = Object.keys(state.members).find(k => state.members[k].id === discordId);
-                if (!existingKey) {
-                    existingKey = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || `user_${discordId.slice(-4)}`;
-                }
-
-                state.members[existingKey] = { name, id: discordId };
-                await saveData();
-
-                if (state.packsMenuMessageId && interaction.channel) {
-                    const menuMsg = await interaction.channel.messages.fetch(state.packsMenuMessageId).catch(() => null);
-                    if (menuMsg) await menuMsg.edit(buildPacksConfigPayload()).catch(() => null);
-                }
-
-                await replyEphemeral(interaction, {
-                    content: `✅ Pessoa **${name}** (<@${discordId}>) salva! Agora você pode selecioná-la nos menus acima.`
-                });
-                return;
-            }
-
-            // 3. Wardrobe Time Modal
+            // 2. Wardrobe Time Modal
             if (customId === 'modal_wardrobe_time') {
                 const costumeRaw = interaction.fields.getTextInputValue('input_costume_dhm').trim();
                 const underRaw = interaction.fields.getTextInputValue('input_undergarment_dhm').trim();
