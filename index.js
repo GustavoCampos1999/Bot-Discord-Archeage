@@ -57,9 +57,11 @@ const USE_JSONBIN = JSONBIN_KEY !== '' && JSONBIN_BIN_ID !== '';
 
 // ===== ÁUDIO AO CONECTAR NO CHAT DE VOZ =====
 const VOICE_TARGET_USER_ID = '372538969805553664';
+const VOICE_COOLDOWN_MS = 30 * 60 * 1000;
 const AUDIO_DIR = __dirname;
 const voiceBusyGuilds = new Set();
 let lastPlayedAudioFile = null;
+let lastVoiceTriggerAt = 0;
 
 function getAudioFiles() {
     try {
@@ -129,6 +131,8 @@ async function handleVoiceTargetJoin(oldState, newState) {
     const channel = newState.channel;
     if (!channel || !channel.joinable) return;
 
+    if (Date.now() - lastVoiceTriggerAt < VOICE_COOLDOWN_MS) return;
+
     const audioFiles = getAudioFiles();
     if (audioFiles.length === 0) return;
 
@@ -168,6 +172,7 @@ async function handleVoiceTargetJoin(oldState, newState) {
         player.play(resource);
 
         await entersState(player, AudioPlayerStatus.Playing, 10_000);
+        lastVoiceTriggerAt = Date.now();
         await entersState(player, AudioPlayerStatus.Idle, 60_000);
     } catch (err) {
         console.error(`Erro ao tocar áudio para ${VOICE_TARGET_USER_ID}:`, err.message);
